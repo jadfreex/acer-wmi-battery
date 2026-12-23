@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
 # bateria — límite de carga al 80% ("modo salud") en laptops Acer desde Linux.
 #
-# Usa el driver experimental acer-wmi-battery:
+# Desde Linux 7.4 el kernel trae el driver acer-wmi-battery y ofrece el límite en
+# charge_types (Long_Life / Standard). En kernels anteriores usa el driver
+# experimental acer-wmi-battery de fuera del árbol:
 #   https://github.com/frederik-h/acer-wmi-battery
-# Probado a mano en una Acer Nitro AN517-55 con Fedora 44: el firmware guarda
-# el ajuste y lo respeta tras reinicios y apagados, aunque el módulo no esté
-# cargado. Por eso este script carga el módulo solo para leer o cambiar el
-# ajuste, y luego lo deja como estaba.
+# Con este último, probado a mano en una Acer Nitro AN517-55 con Fedora 44: el
+# firmware guarda el ajuste y lo respeta tras reinicios y apagados, aunque el
+# módulo no esté cargado. Por eso este script carga el módulo solo para leer o
+# cambiar el ajuste, y luego lo deja como estaba.
 #
 # Uso:
 #   bateria            muestra el estado (lee el ajuste real del firmware)
 #   bateria 80         activa el límite al 80%   (alias: on, salud)
 #   bateria 100        quita el límite            (alias: off, completa)
 #
-# Si el kernel cambió desde la última compilación, recompila el módulo solo.
+# En kernels sin driver propio, si el kernel cambió desde la última compilación,
+# recompila el módulo solo.
 
 set -euo pipefail
 PATH="$PATH:/usr/sbin:/sbin"   # modinfo, insmod y rmmod viven ahí en algunas distros
@@ -30,7 +33,9 @@ SYS="${BATERIA_SYS:-/sys}"
 KBUILD="${BATERIA_KBUILD:-/lib/modules/$KVER/build}"
 DRV="$SYS/bus/wmi/drivers/acer-wmi-battery"
 
-CARGADO_POR_MI=0
+CARGADO_POR_MI=0   # 1: al salir hay que descargar el módulo
+REPONER=0          # 1: ya estaba cargado; al salir se vuelve a cargar como antes
+TIPOS=""           # ruta de charge_types si se usa el driver del kernel
 
 die()  { printf 'bateria: %s\n' "$*" >&2; exit 1; }
 info() { printf '› %s\n' "$*"; }
@@ -47,7 +52,8 @@ Uso: bateria [estado | 80 | 100]
            Alias: off, completa
 
 Ejecútalo como tu usuario normal; pide sudo solo cuando lo necesita.
-Código del driver: ~/repository/acer-wmi-battery
+En Linux 7.4 o posterior usa el driver del kernel; antes, compila el de
+~/repository/acer-wmi-battery
 (otra ubicación: exporta ACER_WMI_BATTERY_DIR=/ruta).
 EOF
 }
@@ -56,6 +62,7 @@ EOF
 
 bateria_dir() {
     local d
+    [[ -n $TIPOS ]] && { printf '%s\n' "${TIPOS%/*}"; return 0; }
     for d in "$SYS"/class/power_supply/BAT*; do
         [[ -d $d ]] && { printf '%s\n' "$d"; return 0; }
     done
@@ -86,11 +93,11 @@ traducir() {
 }
 
 mostrar_estado() {
-    local bat cap st modo t
+    local bat cap st modo t fuente div
     bat="$(bateria_dir)" || die "no encontré la batería en $SYS/class/power_supply"
     cap="$(<"$bat/capacity")"
     st="$(<"$bat/status")"
-    modo="$(<"$DRV/health_mode")"
+    modo="$(leer_modo)"
 
     case $modo in
         1) printf 'Límite 80%%:  activado\n' ;;
@@ -103,10 +110,12 @@ mostrar_estado() {
     else
         printf 'Cargador:    desconectado\n'
     fi
-    # La temperatura viene en milésimas de °C; no todos los firmwares la dan.
-    if t="$(cat "$DRV/temperature" 2>/dev/null)" && [[ $t =~ ^-?[0-9]+$ ]] \
-        && (( t > -20000 && t < 100000 )); then
-        printf 'Temperatura: %s °C\n' "$(awk -v t="$t" 'BEGIN { printf "%.1f", t / 1000 }')"
+    # La temperatura viene en décimas de °C con el driver del kernel y en
+    # milésimas con el de fuera del árbol; no todos los firmwares la dan.
+    if [[ -n $TIPOS ]]; then fuente="$bat/temp" div=10; else fuente="$DRV/temperature" div=1000; fi
+    if t="$(cat "$fuente" 2>/dev/null)" && [[ $t =~ ^-?[0-9]+$ ]] \
+        && (( t > -20 * div && t < 100 * div )); then
+        printf 'Temperatura: %s °C\n' "$(awk -v t="$t" -v d="$div" 'BEGIN { printf "%.1f", t / d }')"
     fi
 }
 
@@ -164,19 +173,82 @@ compilar_si_hace_falta() {
     rm -f "$log"
 }
 
+# Busca una batería cuyo charge_types (driver del kernel, 7.4+) ofrezca
+# Long_Life y anota su ruta en TIPOS.
+buscar_charge_types() {
+    local d t
+    for d in "$SYS"/class/power_supply/BAT*; do
+        [[ -e $d/charge_types ]] || continue
+        t="$(cat "$d/charge_types" 2>/dev/null)" \
+            || die "existe $d/charge_types pero no se puede leer: el firmware no contesta o no soporta el modo salud."
+        [[ $t == *Long_Life* ]] || continue
+        TIPOS="$d/charge_types"
+        return 0
+    done
+    return 1
+}
+
+# Linux 7.4+: el kernel trae el driver, pero solo ofrece el límite en los modelos
+# de su lista (o con force=1).
+usar_driver_del_kernel() {
+    local ruta="$1" estaba=0 modelo r=""
+
+    [[ $ruta != "(builtin)" ]] || die "el driver viene integrado en este kernel y no ofrece el límite aquí.
+  Añade $MODULE.force=1 a la línea de arranque del kernel y reinicia."
+
+    if [[ -d $DRV ]]; then
+        estaba=1
+    else
+        sudo modprobe "$MODULE" || die "modprobe $MODULE falló."
+        CARGADO_POR_MI=1
+        buscar_charge_types && return 0    # el modelo está en la lista
+    fi
+
+    modelo="$(cat "$SYS/class/dmi/id/product_name" 2>/dev/null)" || modelo="este modelo"
+    printf '%s\n' \
+        "El kernel $KVER ya trae $MODULE, pero no ofrece el límite en este equipo:" \
+        "solo lo activa en una lista de modelos, y lo normal es que «$modelo» no esté." \
+        "Con force=1 se salta la lista. Cargarlo así no cambia el ajuste, pero marca" \
+        "el kernel como alterado (tainted) hasta reiniciar."
+    read -rp "¿Lo recargo con force=1 mientras corre bateria? [s/N] " r || r=""
+    [[ $r == [sS]* ]] || die "no lo recargué. A mano:
+  sudo modprobe -r $MODULE
+  sudo modprobe $MODULE force=1
+Para que quede así en cada arranque, crea /etc/modprobe.d/acer-wmi-battery.conf
+con esta línea (bateria no escribe en /etc):
+  options $MODULE force=1"
+
+    sudo rmmod "$MODULE" || die "no pude descargar $MODULE para recargarlo."
+    CARGADO_POR_MI=0
+    REPONER=$estaba
+    sudo modprobe "$MODULE" force=1 || die "modprobe $MODULE force=1 falló."
+    CARGADO_POR_MI=1
+    buscar_charge_types || die "ni con force=1 apareció Long_Life en charge_types."
+}
+
 asegurar_modulo() {
-    local err otro
-    [[ -d $DRV ]] && return 0
+    local err ruta
+    buscar_charge_types && return 0          # kernel 7.4+ con el límite a la vista
+    [[ -e $DRV/health_mode ]] && return 0    # driver de fuera del árbol ya cargado
 
     tiene_guid || die "el firmware no expone la interfaz WMI $GUID; este driver no funciona en este equipo."
 
-    # Si algún día el kernel de Fedora (o un paquete akmod/DKMS) instala su
-    # propia versión del driver, mezclarla con la compilada a mano da conflictos.
-    if otro="$(modinfo -n "$MODULE" 2>/dev/null)"; then
-        die "ya hay un $MODULE instalado en el sistema ($otro).
-  Si viene del kernel, revisa si existe /sys/class/power_supply/BAT*/charge_control_end_threshold:
-  quizá ya no necesitas este script."
+    # Un módulo instalado puede ser el del kernel (bajo .../kernel/) o una copia
+    # ajena (DKMS, akmods, a mano); mezclar esta con la compilada da conflictos.
+    if ruta="$(modinfo -n "$MODULE" 2>/dev/null)"; then
+        case $ruta in
+            "(builtin)"|*/modules/"$KVER"/kernel/*) usar_driver_del_kernel "$ruta"; return 0 ;;
+            *) die "ya hay un $MODULE instalado que no es el del kernel:
+  $ruta
+  No lo mezclo con el que compila este script. Para usar el instalado,
+  recárgalo y vuelve a correr bateria:
+    sudo modprobe -r $MODULE
+    sudo modprobe $MODULE
+  Si no lo quieres, desinstálalo." ;;
+        esac
     fi
+    [[ -d $DRV ]] && die "hay un $MODULE cargado sin health_mode ni charge_types y modinfo no lo encuentra.
+  Descárgalo (sudo modprobe -r $MODULE) o reinicia."
 
     compilar_si_hace_falta
 
@@ -194,27 +266,56 @@ asegurar_modulo() {
 # de salida del driver solo lo desregistra y no le habla al firmware.
 limpiar() {
     if (( CARGADO_POR_MI )); then
-        sudo rmmod "$MODULE" 2>/dev/null \
-            || printf 'bateria: no pude descargar el módulo; se irá al reiniciar.\n' >&2
+        if ! sudo rmmod "$MODULE" 2>/dev/null; then
+            printf 'bateria: no pude descargar el módulo; se irá al reiniciar.\n' >&2
+            return 0
+        fi
+    fi
+    if (( REPONER )); then
+        sudo modprobe "$MODULE" 2>/dev/null \
+            || printf 'bateria: no pude volver a cargar el módulo; se cargará solo al reiniciar.\n' >&2
     fi
 }
 
 # ----------------------------------------------------------------- ajuste ---
 
+# Modo actual según el firmware: 1 = límite al 80%, 0 = sin límite.
+leer_modo() {
+    local t
+    [[ -n $TIPOS ]] || { cat "$DRV/health_mode"; return; }
+    t="$(cat "$TIPOS")" || die "no pude leer $TIPOS."
+    case $t in    # el activo va entre corchetes: "Standard [Long_Life]"
+        *"[Long_Life]"*) echo 1 ;;
+        *"[Standard]"*)  echo 0 ;;
+        *)               echo "$t" ;;
+    esac
+}
+
+escribir_modo() {
+    local valor=Standard
+    if [[ -z $TIPOS ]]; then
+        echo "$1" | sudo tee "$DRV/health_mode" >/dev/null
+        return
+    fi
+    [[ $1 == 1 ]] && valor=Long_Life
+    echo "$valor" | sudo tee "$TIPOS" >/dev/null \
+        || die "no pude escribir $valor en $TIPOS; el cambio no se aplicó."
+}
+
 aplicar() {
     local quiero="$1" actual nombre
     [[ $quiero == 1 ]] && nombre="activado" || nombre="desactivado"
 
-    actual="$(<"$DRV/health_mode")"
+    actual="$(leer_modo)"
     [[ $actual == -1 ]] && die "el firmware dice que no soporta el modo salud."
 
     if [[ $actual == "$quiero" ]]; then
         info "El límite ya estaba $nombre; no cambio nada."
     else
-        echo "$quiero" | sudo tee "$DRV/health_mode" >/dev/null
-        # El driver vuelve a consultar al firmware después de escribir,
+        escribir_modo "$quiero"
+        # Los dos drivers vuelven a consultar al firmware después de escribir,
         # así que esta lectura es la respuesta real del firmware.
-        actual="$(<"$DRV/health_mode")"
+        actual="$(leer_modo)"
         [[ $actual == "$quiero" ]] \
             || die "escribí $quiero pero el firmware reporta $actual; el cambio no se aplicó."
         info "Límite $nombre (confirmado por el firmware)."
