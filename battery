@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# bateria — límite de carga al 80% ("modo salud") en laptops Acer desde Linux.
+# battery — límite de carga al 80% ("modo salud") en laptops Acer desde Linux.
 #
 # Desde Linux 7.4 el kernel trae el driver acer-wmi-battery y ofrece el límite en
 # charge_types (Long_Life / Standard). En kernels anteriores usa el driver
@@ -11,9 +11,9 @@
 # cambiar el ajuste, y luego lo deja como estaba.
 #
 # Uso:
-#   bateria            muestra el estado (lee el ajuste real del firmware)
-#   bateria 80         activa el límite al 80%   (alias: on, salud)
-#   bateria 100        quita el límite            (alias: off, completa)
+#   battery            muestra el estado (lee el ajuste real del firmware)
+#   battery 80         activa el límite al 80%   (alias: on, salud)
+#   battery 100        quita el límite            (alias: off, completa)
 #
 # En kernels sin driver propio, si el kernel cambió desde la última compilación,
 # recompila el módulo solo.
@@ -37,12 +37,12 @@ CARGADO_POR_MI=0   # 1: al salir hay que descargar el módulo
 REPONER=0          # 1: ya estaba cargado; al salir se vuelve a cargar como antes
 TIPOS=""           # ruta de charge_types si se usa el driver del kernel
 
-die()  { printf 'bateria: %s\n' "$*" >&2; exit 1; }
+die()  { printf 'battery: %s\n' "$*" >&2; exit 1; }
 info() { printf '› %s\n' "$*"; }
 
 uso() {
     cat <<'EOF'
-Uso: bateria [estado | 80 | 100]
+Uso: battery [estado | 80 | 100]
 
   estado   Muestra si el límite está activo (leído del firmware),
            el porcentaje, el estado de carga y el cargador.
@@ -210,12 +210,12 @@ usar_driver_del_kernel() {
         "solo lo activa en una lista de modelos, y lo normal es que «$modelo» no esté." \
         "Con force=1 se salta la lista. Cargarlo así no cambia el ajuste, pero marca" \
         "el kernel como alterado (tainted) hasta reiniciar."
-    read -rp "¿Lo recargo con force=1 mientras corre bateria? [s/N] " r || r=""
+    read -rp "¿Lo recargo con force=1 mientras corre battery? [s/N] " r || r=""
     [[ $r == [sS]* ]] || die "no lo recargué. A mano:
   sudo modprobe -r $MODULE
   sudo modprobe $MODULE force=1
 Para que quede así en cada arranque, crea /etc/modprobe.d/acer-wmi-battery.conf
-con esta línea (bateria no escribe en /etc):
+con esta línea (battery no escribe en /etc):
   options $MODULE force=1"
 
     sudo rmmod "$MODULE" || die "no pude descargar $MODULE para recargarlo."
@@ -241,7 +241,7 @@ asegurar_modulo() {
             *) die "ya hay un $MODULE instalado que no es el del kernel:
   $ruta
   No lo mezclo con el que compila este script. Para usar el instalado,
-  recárgalo y vuelve a correr bateria:
+  recárgalo y vuelve a correr battery:
     sudo modprobe -r $MODULE
     sudo modprobe $MODULE
   Si no lo quieres, desinstálalo." ;;
@@ -267,13 +267,13 @@ asegurar_modulo() {
 limpiar() {
     if (( CARGADO_POR_MI )); then
         if ! sudo rmmod "$MODULE" 2>/dev/null; then
-            printf 'bateria: no pude descargar el módulo; se irá al reiniciar.\n' >&2
+            printf 'battery: no pude descargar el módulo; se irá al reiniciar.\n' >&2
             return 0
         fi
     fi
     if (( REPONER )); then
         sudo modprobe "$MODULE" 2>/dev/null \
-            || printf 'bateria: no pude volver a cargar el módulo; se cargará solo al reiniciar.\n' >&2
+            || printf 'battery: no pude volver a cargar el módulo; se cargará solo al reiniciar.\n' >&2
     fi
 }
 
@@ -330,10 +330,10 @@ sugerencia() {
     cargador_conectado || return 0
     if [[ $quiero == 1 && $st == Charging ]] && (( cap >= 80 )); then
         echo
-        info "Sigue cargando arriba de 80%. Dale un par de minutos y revisa con: bateria"
+        info "Sigue cargando arriba de 80%. Dale un par de minutos y revisa con: battery"
     elif [[ $quiero == 0 && $st == "Not charging" ]] && (( cap < 100 )); then
         echo
-        info "Puede tardar unos minutos en empezar a cargar. Revisa con: bateria"
+        info "Puede tardar unos minutos en empezar a cargar. Revisa con: battery"
     fi
 }
 
