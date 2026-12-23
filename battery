@@ -3,7 +3,7 @@
 #
 # Since Linux 7.4 the kernel ships the acer-wmi-battery driver, which offers the
 # limit through charge_types (Long_Life / Standard). On older kernels the script
-# uses the experimental out-of-tree acer-wmi-battery driver:
+# builds the experimental out-of-tree driver of this repository, a fork of:
 #   https://github.com/frederik-h/acer-wmi-battery
 # With the latter, tested by hand on an Acer Nitro AN517-55 with Fedora 44: the
 # firmware stores the setting and keeps it across reboots and shutdowns, even
@@ -16,13 +16,19 @@
 #   battery 100        remove the limit       (aliases: off, full)
 #
 # On kernels without their own driver, the module is rebuilt automatically if
-# the kernel changed since the last build.
+# the kernel or the source changed since the last build.
 
 set -euo pipefail
 PATH="$PATH:/usr/sbin:/sbin"   # modinfo, insmod and rmmod live there on some distros
 
-SRC_DIR="${ACER_WMI_BATTERY_DIR:-$HOME/repository/acer-wmi-battery}"
-REPO_URL="https://github.com/frederik-h/acer-wmi-battery.git"
+# Driver source: ACER_WMI_BATTERY_DIR, else the repository this script is in (a
+# symlink to the script works too), else a clone in ~/repository.
+SRC_DIR="${ACER_WMI_BATTERY_DIR:-}"
+if [[ -z $SRC_DIR ]]; then
+    SRC_DIR="$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")"
+    [[ -f $SRC_DIR/acer-wmi-battery.c ]] || SRC_DIR="$HOME/repository/acer-wmi-battery"
+fi
+REPO_URL="https://github.com/jadfreex/acer-wmi-battery.git"
 MODULE="acer_wmi_battery"
 KO="$SRC_DIR/acer-wmi-battery.ko"
 GUID="79772EC5-04B1-4BFD-843C-61E7F77B6CC9"
@@ -53,7 +59,7 @@ Usage: battery [status | 80 | 100]
 
 Run it as your normal user; it asks for sudo only when it needs it.
 On Linux 7.4 or later it uses the kernel's driver; on older kernels it builds
-the one in ~/repository/acer-wmi-battery
+the one next to this script, or else in ~/repository/acer-wmi-battery
 (for another location, export ACER_WMI_BATTERY_DIR=/path).
 EOF
 }
@@ -148,8 +154,13 @@ build_if_needed() {
     if [[ -f $KO ]]; then
         # vermagic tells which kernel it was built for; a .ko does not load on another.
         vm="$(modinfo -F vermagic "$KO" 2>/dev/null | awk '{ print $1 }')"
-        [[ $vm == "$KVER" ]] && return 0
-        info "The module is for kernel ${vm:-unknown} and you are running $KVER: rebuilding."
+        if [[ $vm != "$KVER" ]]; then
+            info "The module is for kernel ${vm:-unknown} and you are running $KVER: rebuilding."
+        elif [[ $SRC_DIR/acer-wmi-battery.c -nt $KO ]]; then
+            info "The source is newer than the module: rebuilding."
+        else
+            return 0
+        fi
     else
         info "Building the module for kernel $KVER."
     fi
