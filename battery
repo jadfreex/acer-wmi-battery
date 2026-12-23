@@ -1,25 +1,25 @@
 #!/usr/bin/env bash
-# battery — límite de carga al 80% ("modo salud") en laptops Acer desde Linux.
+# battery — 80% charge limit ("health mode") on Acer laptops from Linux.
 #
-# Desde Linux 7.4 el kernel trae el driver acer-wmi-battery y ofrece el límite en
-# charge_types (Long_Life / Standard). En kernels anteriores usa el driver
-# experimental acer-wmi-battery de fuera del árbol:
+# Since Linux 7.4 the kernel ships the acer-wmi-battery driver, which offers the
+# limit through charge_types (Long_Life / Standard). On older kernels the script
+# uses the experimental out-of-tree acer-wmi-battery driver:
 #   https://github.com/frederik-h/acer-wmi-battery
-# Con este último, probado a mano en una Acer Nitro AN517-55 con Fedora 44: el
-# firmware guarda el ajuste y lo respeta tras reinicios y apagados, aunque el
-# módulo no esté cargado. Por eso este script carga el módulo solo para leer o
-# cambiar el ajuste, y luego lo deja como estaba.
+# With the latter, tested by hand on an Acer Nitro AN517-55 with Fedora 44: the
+# firmware stores the setting and keeps it across reboots and shutdowns, even
+# when the module is not loaded. That is why this script loads the module only
+# to read or change the setting, and then leaves things as they were.
 #
-# Uso:
-#   battery            muestra el estado (lee el ajuste real del firmware)
-#   battery 80         activa el límite al 80%   (alias: on, salud)
-#   battery 100        quita el límite            (alias: off, completa)
+# Usage:
+#   battery            show the state (reads the actual setting from the firmware)
+#   battery 80         enable the 80% limit   (aliases: on, salud)
+#   battery 100        remove the limit       (aliases: off, completa)
 #
-# En kernels sin driver propio, si el kernel cambió desde la última compilación,
-# recompila el módulo solo.
+# On kernels without their own driver, the module is rebuilt automatically if
+# the kernel changed since the last build.
 
 set -euo pipefail
-PATH="$PATH:/usr/sbin:/sbin"   # modinfo, insmod y rmmod viven ahí en algunas distros
+PATH="$PATH:/usr/sbin:/sbin"   # modinfo, insmod and rmmod live there on some distros
 
 SRC_DIR="${ACER_WMI_BATTERY_DIR:-$HOME/repository/acer-wmi-battery}"
 REPO_URL="https://github.com/frederik-h/acer-wmi-battery.git"
@@ -28,14 +28,14 @@ KO="$SRC_DIR/acer-wmi-battery.ko"
 GUID="79772EC5-04B1-4BFD-843C-61E7F77B6CC9"
 KVER="$(uname -r)"
 
-# Rutas del sistema. Las variables BATERIA_* existen solo para pruebas.
+# System paths. The BATERIA_* variables exist only for testing.
 SYS="${BATERIA_SYS:-/sys}"
 KBUILD="${BATERIA_KBUILD:-/lib/modules/$KVER/build}"
 DRV="$SYS/bus/wmi/drivers/acer-wmi-battery"
 
-CARGADO_POR_MI=0   # 1: al salir hay que descargar el módulo
-REPONER=0          # 1: ya estaba cargado; al salir se vuelve a cargar como antes
-TIPOS=""           # ruta de charge_types si se usa el driver del kernel
+CARGADO_POR_MI=0   # 1: the module must be unloaded on exit
+REPONER=0          # 1: it was already loaded; on exit it is loaded again as before
+TIPOS=""           # path of charge_types when the in-kernel driver is used
 
 die()  { printf 'battery: %s\n' "$*" >&2; exit 1; }
 info() { printf '› %s\n' "$*"; }
@@ -58,7 +58,7 @@ En Linux 7.4 o posterior usa el driver del kernel; antes, compila el de
 EOF
 }
 
-# ---------------------------------------------------------------- batería ---
+# ---------------------------------------------------------------- battery ---
 
 bateria_dir() {
     local d
@@ -69,8 +69,8 @@ bateria_dir() {
     return 1
 }
 
-# Busca el cargador por tipo (Mains = eliminador, USB = USB-C), no por nombre:
-# en esta Nitro se llama ACAD, pero en otras Acer puede llamarse AC o ADP1.
+# Find the charger by type (Mains = power adapter, USB = USB-C), not by name:
+# on this Nitro it is called ACAD, but on other Acers it may be AC or ADP1.
 cargador_conectado() {
     local d tipo
     for d in "$SYS"/class/power_supply/*; do
@@ -110,8 +110,8 @@ mostrar_estado() {
     else
         printf 'Cargador:    desconectado\n'
     fi
-    # La temperatura viene en décimas de °C con el driver del kernel y en
-    # milésimas con el de fuera del árbol; no todos los firmwares la dan.
+    # The in-kernel driver reports the temperature in tenths of °C and the
+    # out-of-tree one in thousandths; not every firmware provides it.
     if [[ -n $TIPOS ]]; then fuente="$bat/temp" div=10; else fuente="$DRV/temperature" div=1000; fi
     if t="$(cat "$fuente" 2>/dev/null)" && [[ $t =~ ^-?[0-9]+$ ]] \
         && (( t > -20 * div && t < 100 * div )); then
@@ -119,7 +119,7 @@ mostrar_estado() {
     fi
 }
 
-# ----------------------------------------------------------------- módulo ---
+# ----------------------------------------------------------------- module ---
 
 tiene_guid() {
     local d n
@@ -156,7 +156,7 @@ compilar_si_hace_falta() {
     fi
 
     if [[ -f $KO ]]; then
-        # vermagic dice para qué kernel se compiló; un .ko no carga en otro.
+        # vermagic tells which kernel it was built for; a .ko does not load on another.
         vm="$(modinfo -F vermagic "$KO" 2>/dev/null | awk '{ print $1 }')"
         [[ $vm == "$KVER" ]] && return 0
         info "El módulo es para el kernel ${vm:-desconocido} y estás en $KVER: recompilo."
@@ -173,8 +173,8 @@ compilar_si_hace_falta() {
     rm -f "$log"
 }
 
-# Busca una batería cuyo charge_types (driver del kernel, 7.4+) ofrezca
-# Long_Life y anota su ruta en TIPOS.
+# Look for a battery whose charge_types (in-kernel driver, 7.4+) offers
+# Long_Life, and store its path in TIPOS.
 buscar_charge_types() {
     local d t
     for d in "$SYS"/class/power_supply/BAT*; do
@@ -188,8 +188,8 @@ buscar_charge_types() {
     return 1
 }
 
-# Linux 7.4+: el kernel trae el driver, pero solo ofrece el límite en los modelos
-# de su lista (o con force=1).
+# Linux 7.4+: the kernel ships the driver, but only offers the limit on the
+# models in its list (or with force=1).
 usar_driver_del_kernel() {
     local ruta="$1" estaba=0 modelo r=""
 
@@ -201,7 +201,7 @@ usar_driver_del_kernel() {
     else
         sudo modprobe "$MODULE" || die "modprobe $MODULE falló."
         CARGADO_POR_MI=1
-        buscar_charge_types && return 0    # el modelo está en la lista
+        buscar_charge_types && return 0    # the model is in the list
     fi
 
     modelo="$(cat "$SYS/class/dmi/id/product_name" 2>/dev/null)" || modelo="este modelo"
@@ -228,13 +228,13 @@ con esta línea (battery no escribe en /etc):
 
 asegurar_modulo() {
     local err ruta
-    buscar_charge_types && return 0          # kernel 7.4+ con el límite a la vista
-    [[ -e $DRV/health_mode ]] && return 0    # driver de fuera del árbol ya cargado
+    buscar_charge_types && return 0          # kernel 7.4+ with the limit already visible
+    [[ -e $DRV/health_mode ]] && return 0    # out-of-tree driver already loaded
 
     tiene_guid || die "el firmware no expone la interfaz WMI $GUID; este driver no funciona en este equipo."
 
-    # Un módulo instalado puede ser el del kernel (bajo .../kernel/) o una copia
-    # ajena (DKMS, akmods, a mano); mezclar esta con la compilada da conflictos.
+    # An installed module may be the kernel's own (under .../kernel/) or a foreign
+    # copy (DKMS, akmods, by hand); mixing that one with a built one conflicts.
     if ruta="$(modinfo -n "$MODULE" 2>/dev/null)"; then
         case $ruta in
             "(builtin)"|*/modules/"$KVER"/kernel/*) usar_driver_del_kernel "$ruta"; return 0 ;;
@@ -254,16 +254,15 @@ asegurar_modulo() {
 
     if ! err="$(sudo insmod "$KO" 2>&1)"; then
         if [[ $err == *"Key was rejected"* ]]; then
-            die "Secure Boot está bloqueando el módulo. Hay que firmarlo con una llave MOK
-  (sección «Si algún día activas Secure Boot» de la guía)."
+            die "Secure Boot está bloqueando el módulo. Hay que firmarlo con una llave MOK"
         fi
         die "insmod falló: $err"
     fi
     CARGADO_POR_MI=1
 }
 
-# Deja el módulo como lo encontró. Descargarlo no cambia el ajuste: la función
-# de salida del driver solo lo desregistra y no le habla al firmware.
+# Leave the module as it was found. Unloading it does not change the setting: the
+# driver's exit function only unregisters it and does not talk to the firmware.
 limpiar() {
     if (( CARGADO_POR_MI )); then
         if ! sudo rmmod "$MODULE" 2>/dev/null; then
@@ -277,14 +276,14 @@ limpiar() {
     fi
 }
 
-# ----------------------------------------------------------------- ajuste ---
+# ---------------------------------------------------------------- setting ---
 
-# Modo actual según el firmware: 1 = límite al 80%, 0 = sin límite.
+# Current mode according to the firmware: 1 = 80% limit, 0 = no limit.
 leer_modo() {
     local t
     [[ -n $TIPOS ]] || { cat "$DRV/health_mode"; return; }
     t="$(cat "$TIPOS")" || die "no pude leer $TIPOS."
-    case $t in    # el activo va entre corchetes: "Standard [Long_Life]"
+    case $t in    # the active one is in brackets: "Standard [Long_Life]"
         *"[Long_Life]"*) echo 1 ;;
         *"[Standard]"*)  echo 0 ;;
         *)               echo "$t" ;;
@@ -313,8 +312,8 @@ aplicar() {
         info "El límite ya estaba $nombre; no cambio nada."
     else
         escribir_modo "$quiero"
-        # Los dos drivers vuelven a consultar al firmware después de escribir,
-        # así que esta lectura es la respuesta real del firmware.
+        # Both drivers query the firmware again after a write, so this reading is
+        # the firmware's actual answer.
         actual="$(leer_modo)"
         [[ $actual == "$quiero" ]] \
             || die "escribí $quiero pero el firmware reporta $actual; el cambio no se aplicó."
