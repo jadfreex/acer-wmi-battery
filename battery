@@ -12,8 +12,8 @@
 #
 # Usage:
 #   battery            show the state (reads the actual setting from the firmware)
-#   battery 80         enable the 80% limit   (aliases: on, salud)
-#   battery 100        remove the limit       (aliases: off, completa)
+#   battery 80         enable the 80% limit   (aliases: on, health)
+#   battery 100        remove the limit       (aliases: off, full)
 #
 # On kernels without their own driver, the module is rebuilt automatically if
 # the kernel changed since the last build.
@@ -28,41 +28,41 @@ KO="$SRC_DIR/acer-wmi-battery.ko"
 GUID="79772EC5-04B1-4BFD-843C-61E7F77B6CC9"
 KVER="$(uname -r)"
 
-# System paths. The BATERIA_* variables exist only for testing.
-SYS="${BATERIA_SYS:-/sys}"
-KBUILD="${BATERIA_KBUILD:-/lib/modules/$KVER/build}"
+# System paths. The BATTERY_* variables exist only for testing.
+SYS="${BATTERY_SYS:-/sys}"
+KBUILD="${BATTERY_KBUILD:-/lib/modules/$KVER/build}"
 DRV="$SYS/bus/wmi/drivers/acer-wmi-battery"
 
-CARGADO_POR_MI=0   # 1: the module must be unloaded on exit
-REPONER=0          # 1: it was already loaded; on exit it is loaded again as before
-TIPOS=""           # path of charge_types when the in-kernel driver is used
+LOADED_BY_US=0     # 1: the module must be unloaded on exit
+RESTORE=0          # 1: it was already loaded; on exit it is loaded again as before
+CHARGE_TYPES=""    # path of charge_types when the in-kernel driver is used
 
 die()  { printf 'battery: %s\n' "$*" >&2; exit 1; }
 info() { printf '› %s\n' "$*"; }
 
-uso() {
+usage() {
     cat <<'EOF'
-Uso: battery [estado | 80 | 100]
+Usage: battery [status | 80 | 100]
 
-  estado   Muestra si el límite está activo (leído del firmware),
-           el porcentaje, el estado de carga y el cargador.
-  80       Activa el límite: la batería deja de cargar al 80%.
-           Alias: on, salud
-  100      Quita el límite: carga completa (por ejemplo, antes de un viaje).
-           Alias: off, completa
+  status   Show whether the limit is enabled (read from the firmware),
+           the percentage, the charging status and the charger.
+  80       Enable the limit: the battery stops charging at 80%.
+           Aliases: on, health
+  100      Remove the limit: full charge (for example, before a trip).
+           Aliases: off, full
 
-Ejecútalo como tu usuario normal; pide sudo solo cuando lo necesita.
-En Linux 7.4 o posterior usa el driver del kernel; antes, compila el de
-~/repository/acer-wmi-battery
-(otra ubicación: exporta ACER_WMI_BATTERY_DIR=/ruta).
+Run it as your normal user; it asks for sudo only when it needs it.
+On Linux 7.4 or later it uses the kernel's driver; on older kernels it builds
+the one in ~/repository/acer-wmi-battery
+(for another location, export ACER_WMI_BATTERY_DIR=/path).
 EOF
 }
 
 # ---------------------------------------------------------------- battery ---
 
-bateria_dir() {
+battery_dir() {
     local d
-    [[ -n $TIPOS ]] && { printf '%s\n' "${TIPOS%/*}"; return 0; }
+    [[ -n $CHARGE_TYPES ]] && { printf '%s\n' "${CHARGE_TYPES%/*}"; return 0; }
     for d in "$SYS"/class/power_supply/BAT*; do
         [[ -d $d ]] && { printf '%s\n' "$d"; return 0; }
     done
@@ -71,57 +71,47 @@ bateria_dir() {
 
 # Find the charger by type (Mains = power adapter, USB = USB-C), not by name:
 # on this Nitro it is called ACAD, but on other Acers it may be AC or ADP1.
-cargador_conectado() {
-    local d tipo
+charger_connected() {
+    local d kind
     for d in "$SYS"/class/power_supply/*; do
         [[ -r $d/type && -r $d/online ]] || continue
-        tipo="$(<"$d/type")"
-        [[ $tipo == Mains || $tipo == USB ]] || continue
+        kind="$(<"$d/type")"
+        [[ $kind == Mains || $kind == USB ]] || continue
         [[ $(<"$d/online") == 1 ]] && return 0
     done
     return 1
 }
 
-traducir() {
-    case $1 in
-        Charging)       echo "cargando" ;;
-        Discharging)    echo "descargando" ;;
-        "Not charging") echo "sin cargar" ;;
-        Full)           echo "llena" ;;
-        *)              echo "$1" ;;
-    esac
-}
-
-mostrar_estado() {
-    local bat cap st modo t fuente div
-    bat="$(bateria_dir)" || die "no encontré la batería en $SYS/class/power_supply"
+show_status() {
+    local bat cap st mode t src div
+    bat="$(battery_dir)" || die "no battery found in $SYS/class/power_supply"
     cap="$(<"$bat/capacity")"
     st="$(<"$bat/status")"
-    modo="$(leer_modo)"
+    mode="$(read_mode)"
 
-    case $modo in
-        1) printf 'Límite 80%%:  activado\n' ;;
-        0) printf 'Límite 80%%:  desactivado (carga hasta 100%%)\n' ;;
-        *) printf 'Límite 80%%:  no disponible (%s)\n' "$modo" ;;
+    case $mode in
+        1) printf '80%% limit:   enabled\n' ;;
+        0) printf '80%% limit:   disabled (charges to 100%%)\n' ;;
+        *) printf '80%% limit:   not available (%s)\n' "$mode" ;;
     esac
-    printf 'Batería:     %s%% · %s (%s)\n' "$cap" "$st" "$(traducir "$st")"
-    if cargador_conectado; then
-        printf 'Cargador:    conectado\n'
+    printf 'Battery:     %s%% · %s\n' "$cap" "$st"
+    if charger_connected; then
+        printf 'Charger:     connected\n'
     else
-        printf 'Cargador:    desconectado\n'
+        printf 'Charger:     disconnected\n'
     fi
     # The in-kernel driver reports the temperature in tenths of °C and the
     # out-of-tree one in thousandths; not every firmware provides it.
-    if [[ -n $TIPOS ]]; then fuente="$bat/temp" div=10; else fuente="$DRV/temperature" div=1000; fi
-    if t="$(cat "$fuente" 2>/dev/null)" && [[ $t =~ ^-?[0-9]+$ ]] \
+    if [[ -n $CHARGE_TYPES ]]; then src="$bat/temp" div=10; else src="$DRV/temperature" div=1000; fi
+    if t="$(cat "$src" 2>/dev/null)" && [[ $t =~ ^-?[0-9]+$ ]] \
         && (( t > -20 * div && t < 100 * div )); then
-        printf 'Temperatura: %s °C\n' "$(awk -v t="$t" -v d="$div" 'BEGIN { printf "%.1f", t / d }')"
+        printf 'Temperature: %s °C\n' "$(awk -v t="$t" -v d="$div" 'BEGIN { printf "%.1f", t / d }')"
     fi
 }
 
 # ----------------------------------------------------------------- module ---
 
-tiene_guid() {
+has_guid() {
     local d n
     for d in "$SYS"/bus/wmi/devices/*; do
         n="${d##*/}"
@@ -130,28 +120,28 @@ tiene_guid() {
     return 1
 }
 
-instalar_dependencias() {
-    local faltan=() r=""
-    command -v make >/dev/null || faltan+=(make)
-    command -v gcc  >/dev/null || faltan+=(gcc)
-    [[ -d $KBUILD ]]           || faltan+=("kernel-devel-$KVER")
-    (( ${#faltan[@]} )) || return 0
+install_dependencies() {
+    local missing=() reply=""
+    command -v make >/dev/null || missing+=(make)
+    command -v gcc  >/dev/null || missing+=(gcc)
+    [[ -d $KBUILD ]]           || missing+=("kernel-devel-$KVER")
+    (( ${#missing[@]} )) || return 0
 
-    printf 'Faltan paquetes para compilar: %s\n' "${faltan[*]}"
-    read -rp "¿Los instalo con dnf? [s/N] " r || r=""
-    [[ $r == [sS]* ]] || die "instálalos con: sudo dnf install ${faltan[*]}"
-    sudo dnf install -y "${faltan[@]}" \
-        || die "dnf no pudo instalarlos. Si no encuentra kernel-devel-$KVER, \
-probablemente hay un kernel nuevo pendiente: sudo dnf upgrade --refresh, \
-reinicia y vuelve a intentar."
-    [[ -d $KBUILD ]] || die "sigue sin aparecer $KBUILD; reinicia si acabas de actualizar el kernel."
+    printf 'Packages needed to build are missing: %s\n' "${missing[*]}"
+    read -rp "Install them with dnf? [y/N] " reply || reply=""
+    [[ $reply == [yY]* ]] || die "install them with: sudo dnf install ${missing[*]}"
+    sudo dnf install -y "${missing[@]}" \
+        || die "dnf could not install them. If it cannot find kernel-devel-$KVER, \
+there is probably a new kernel pending: sudo dnf upgrade --refresh, \
+reboot and try again."
+    [[ -d $KBUILD ]] || die "$KBUILD is still missing; reboot if you have just updated the kernel."
 }
 
-compilar_si_hace_falta() {
+build_if_needed() {
     local vm log
     if [[ ! -d $SRC_DIR ]]; then
-        command -v git >/dev/null || die "no encontré $SRC_DIR y falta git: sudo dnf install git"
-        info "No encontré el código en $SRC_DIR; lo descargo."
+        command -v git >/dev/null || die "$SRC_DIR not found and git is missing: sudo dnf install git"
+        info "Source code not found in $SRC_DIR; downloading it."
         git clone --depth 1 "$REPO_URL" "$SRC_DIR"
     fi
 
@@ -159,30 +149,30 @@ compilar_si_hace_falta() {
         # vermagic tells which kernel it was built for; a .ko does not load on another.
         vm="$(modinfo -F vermagic "$KO" 2>/dev/null | awk '{ print $1 }')"
         [[ $vm == "$KVER" ]] && return 0
-        info "El módulo es para el kernel ${vm:-desconocido} y estás en $KVER: recompilo."
+        info "The module is for kernel ${vm:-unknown} and you are running $KVER: rebuilding."
     else
-        info "Compilando el módulo para el kernel $KVER."
+        info "Building the module for kernel $KVER."
     fi
 
-    instalar_dependencias
+    install_dependencies
     log="$(mktemp)"
     if ! (cd "$SRC_DIR" && { make clean >/dev/null 2>&1 || true; } && make) >"$log" 2>&1; then
         tail -n 30 "$log" >&2
-        die "falló la compilación (log completo: $log)"
+        die "the build failed (full log: $log)"
     fi
     rm -f "$log"
 }
 
 # Look for a battery whose charge_types (in-kernel driver, 7.4+) offers
-# Long_Life, and store its path in TIPOS.
-buscar_charge_types() {
+# Long_Life, and store its path in CHARGE_TYPES.
+find_charge_types() {
     local d t
     for d in "$SYS"/class/power_supply/BAT*; do
         [[ -e $d/charge_types ]] || continue
         t="$(cat "$d/charge_types" 2>/dev/null)" \
-            || die "existe $d/charge_types pero no se puede leer: el firmware no contesta o no soporta el modo salud."
+            || die "$d/charge_types exists but cannot be read: the firmware does not answer or does not support health mode."
         [[ $t == *Long_Life* ]] || continue
-        TIPOS="$d/charge_types"
+        CHARGE_TYPES="$d/charge_types"
         return 0
     done
     return 1
@@ -190,99 +180,99 @@ buscar_charge_types() {
 
 # Linux 7.4+: the kernel ships the driver, but only offers the limit on the
 # models in its list (or with force=1).
-usar_driver_del_kernel() {
-    local ruta="$1" estaba=0 modelo r=""
+use_kernel_driver() {
+    local mod_path="$1" was_loaded=0 model reply=""
 
-    [[ $ruta != "(builtin)" ]] || die "el driver viene integrado en este kernel y no ofrece el límite aquí.
-  Añade $MODULE.force=1 a la línea de arranque del kernel y reinicia."
+    [[ $mod_path != "(builtin)" ]] || die "the driver is built into this kernel and does not offer the limit here.
+  Add $MODULE.force=1 to the kernel command line and reboot."
 
     if [[ -d $DRV ]]; then
-        estaba=1
+        was_loaded=1
     else
-        sudo modprobe "$MODULE" || die "modprobe $MODULE falló."
-        CARGADO_POR_MI=1
-        buscar_charge_types && return 0    # the model is in the list
+        sudo modprobe "$MODULE" || die "modprobe $MODULE failed."
+        LOADED_BY_US=1
+        find_charge_types && return 0    # the model is in the list
     fi
 
-    modelo="$(cat "$SYS/class/dmi/id/product_name" 2>/dev/null)" || modelo="este modelo"
+    model="$(cat "$SYS/class/dmi/id/product_name" 2>/dev/null)" || model="this model"
     printf '%s\n' \
-        "El kernel $KVER ya trae $MODULE, pero no ofrece el límite en este equipo:" \
-        "solo lo activa en una lista de modelos, y lo normal es que «$modelo» no esté." \
-        "Con force=1 se salta la lista. Cargarlo así no cambia el ajuste, pero marca" \
-        "el kernel como alterado (tainted) hasta reiniciar."
-    read -rp "¿Lo recargo con force=1 mientras corre battery? [s/N] " r || r=""
-    [[ $r == [sS]* ]] || die "no lo recargué. A mano:
+        "Kernel $KVER already ships $MODULE, but it does not offer the limit on this machine:" \
+        "it only enables it on a list of models, and '$model' is most likely not on it." \
+        "force=1 skips the list. Loading it that way does not change the setting, but it" \
+        "marks the kernel as tainted until you reboot."
+    read -rp "Reload it with force=1 while battery runs? [y/N] " reply || reply=""
+    [[ $reply == [yY]* ]] || die "not reloaded. To do it by hand:
   sudo modprobe -r $MODULE
   sudo modprobe $MODULE force=1
-Para que quede así en cada arranque, crea /etc/modprobe.d/acer-wmi-battery.conf
-con esta línea (battery no escribe en /etc):
+To keep it that way on every boot, create /etc/modprobe.d/acer-wmi-battery.conf
+with this line (battery does not write to /etc):
   options $MODULE force=1"
 
-    sudo rmmod "$MODULE" || die "no pude descargar $MODULE para recargarlo."
-    CARGADO_POR_MI=0
-    REPONER=$estaba
-    sudo modprobe "$MODULE" force=1 || die "modprobe $MODULE force=1 falló."
-    CARGADO_POR_MI=1
-    buscar_charge_types || die "ni con force=1 apareció Long_Life en charge_types."
+    sudo rmmod "$MODULE" || die "could not unload $MODULE to reload it."
+    LOADED_BY_US=0
+    RESTORE=$was_loaded
+    sudo modprobe "$MODULE" force=1 || die "modprobe $MODULE force=1 failed."
+    LOADED_BY_US=1
+    find_charge_types || die "Long_Life did not appear in charge_types even with force=1."
 }
 
-asegurar_modulo() {
-    local err ruta
-    buscar_charge_types && return 0          # kernel 7.4+ with the limit already visible
+ensure_module() {
+    local err mod_path
+    find_charge_types && return 0            # kernel 7.4+ with the limit already visible
     [[ -e $DRV/health_mode ]] && return 0    # out-of-tree driver already loaded
 
-    tiene_guid || die "el firmware no expone la interfaz WMI $GUID; este driver no funciona en este equipo."
+    has_guid || die "the firmware does not expose the WMI interface $GUID; this driver does not work on this machine."
 
     # An installed module may be the kernel's own (under .../kernel/) or a foreign
     # copy (DKMS, akmods, by hand); mixing that one with a built one conflicts.
-    if ruta="$(modinfo -n "$MODULE" 2>/dev/null)"; then
-        case $ruta in
-            "(builtin)"|*/modules/"$KVER"/kernel/*) usar_driver_del_kernel "$ruta"; return 0 ;;
-            *) die "ya hay un $MODULE instalado que no es el del kernel:
-  $ruta
-  No lo mezclo con el que compila este script. Para usar el instalado,
-  recárgalo y vuelve a correr battery:
+    if mod_path="$(modinfo -n "$MODULE" 2>/dev/null)"; then
+        case $mod_path in
+            "(builtin)"|*/modules/"$KVER"/kernel/*) use_kernel_driver "$mod_path"; return 0 ;;
+            *) die "there is already an installed $MODULE that is not the kernel's own:
+  $mod_path
+  It will not be mixed with the one this script builds. To use the installed one,
+  reload it and run battery again:
     sudo modprobe -r $MODULE
     sudo modprobe $MODULE
-  Si no lo quieres, desinstálalo." ;;
+  If you do not want it, uninstall it." ;;
         esac
     fi
-    [[ -d $DRV ]] && die "hay un $MODULE cargado sin health_mode ni charge_types y modinfo no lo encuentra.
-  Descárgalo (sudo modprobe -r $MODULE) o reinicia."
+    [[ -d $DRV ]] && die "a $MODULE is loaded with neither health_mode nor charge_types, and modinfo cannot find it.
+  Unload it (sudo modprobe -r $MODULE) or reboot."
 
-    compilar_si_hace_falta
+    build_if_needed
 
     if ! err="$(sudo insmod "$KO" 2>&1)"; then
         if [[ $err == *"Key was rejected"* ]]; then
-            die "Secure Boot está bloqueando el módulo. Hay que firmarlo con una llave MOK"
+            die "Secure Boot is blocking the module. It has to be signed with a MOK key."
         fi
-        die "insmod falló: $err"
+        die "insmod failed: $err"
     fi
-    CARGADO_POR_MI=1
+    LOADED_BY_US=1
 }
 
 # Leave the module as it was found. Unloading it does not change the setting: the
 # driver's exit function only unregisters it and does not talk to the firmware.
-limpiar() {
-    if (( CARGADO_POR_MI )); then
+cleanup() {
+    if (( LOADED_BY_US )); then
         if ! sudo rmmod "$MODULE" 2>/dev/null; then
-            printf 'battery: no pude descargar el módulo; se irá al reiniciar.\n' >&2
+            printf 'battery: could not unload the module; it will be gone after a reboot.\n' >&2
             return 0
         fi
     fi
-    if (( REPONER )); then
+    if (( RESTORE )); then
         sudo modprobe "$MODULE" 2>/dev/null \
-            || printf 'battery: no pude volver a cargar el módulo; se cargará solo al reiniciar.\n' >&2
+            || printf 'battery: could not load the module again; it will load by itself after a reboot.\n' >&2
     fi
 }
 
 # ---------------------------------------------------------------- setting ---
 
 # Current mode according to the firmware: 1 = 80% limit, 0 = no limit.
-leer_modo() {
+read_mode() {
     local t
-    [[ -n $TIPOS ]] || { cat "$DRV/health_mode"; return; }
-    t="$(cat "$TIPOS")" || die "no pude leer $TIPOS."
+    [[ -n $CHARGE_TYPES ]] || { cat "$DRV/health_mode"; return; }
+    t="$(cat "$CHARGE_TYPES")" || die "could not read $CHARGE_TYPES."
     case $t in    # the active one is in brackets: "Standard [Long_Life]"
         *"[Long_Life]"*) echo 1 ;;
         *"[Standard]"*)  echo 0 ;;
@@ -290,70 +280,70 @@ leer_modo() {
     esac
 }
 
-escribir_modo() {
-    local valor=Standard
-    if [[ -z $TIPOS ]]; then
+write_mode() {
+    local value=Standard
+    if [[ -z $CHARGE_TYPES ]]; then
         echo "$1" | sudo tee "$DRV/health_mode" >/dev/null
         return
     fi
-    [[ $1 == 1 ]] && valor=Long_Life
-    echo "$valor" | sudo tee "$TIPOS" >/dev/null \
-        || die "no pude escribir $valor en $TIPOS; el cambio no se aplicó."
+    [[ $1 == 1 ]] && value=Long_Life
+    echo "$value" | sudo tee "$CHARGE_TYPES" >/dev/null \
+        || die "could not write $value to $CHARGE_TYPES; the change was not applied."
 }
 
-aplicar() {
-    local quiero="$1" actual nombre
-    [[ $quiero == 1 ]] && nombre="activado" || nombre="desactivado"
+apply_mode() {
+    local want="$1" current state
+    [[ $want == 1 ]] && state="enabled" || state="disabled"
 
-    actual="$(leer_modo)"
-    [[ $actual == -1 ]] && die "el firmware dice que no soporta el modo salud."
+    current="$(read_mode)"
+    [[ $current == -1 ]] && die "the firmware says it does not support health mode."
 
-    if [[ $actual == "$quiero" ]]; then
-        info "El límite ya estaba $nombre; no cambio nada."
+    if [[ $current == "$want" ]]; then
+        info "The limit was already $state; nothing changed."
     else
-        escribir_modo "$quiero"
+        write_mode "$want"
         # Both drivers query the firmware again after a write, so this reading is
         # the firmware's actual answer.
-        actual="$(leer_modo)"
-        [[ $actual == "$quiero" ]] \
-            || die "escribí $quiero pero el firmware reporta $actual; el cambio no se aplicó."
-        info "Límite $nombre (confirmado por el firmware)."
+        current="$(read_mode)"
+        [[ $current == "$want" ]] \
+            || die "wrote $want but the firmware reports $current; the change was not applied."
+        info "Limit $state (confirmed by the firmware)."
     fi
 }
 
-sugerencia() {
-    local quiero="$1" bat cap st
-    bat="$(bateria_dir)" || return 0
+hint() {
+    local want="$1" bat cap st
+    bat="$(battery_dir)" || return 0
     cap="$(<"$bat/capacity")"
     st="$(<"$bat/status")"
-    cargador_conectado || return 0
-    if [[ $quiero == 1 && $st == Charging ]] && (( cap >= 80 )); then
+    charger_connected || return 0
+    if [[ $want == 1 && $st == Charging ]] && (( cap >= 80 )); then
         echo
-        info "Sigue cargando arriba de 80%. Dale un par de minutos y revisa con: battery"
-    elif [[ $quiero == 0 && $st == "Not charging" ]] && (( cap < 100 )); then
+        info "Still charging above 80%. Give it a couple of minutes and check with: battery"
+    elif [[ $want == 0 && $st == "Not charging" ]] && (( cap < 100 )); then
         echo
-        info "Puede tardar unos minutos en empezar a cargar. Revisa con: battery"
+        info "It may take a few minutes to start charging. Check with: battery"
     fi
 }
 
 main() {
-    local accion="${1:-estado}" quiero=""
+    local action="${1:-status}" want=""
 
-    case $accion in
-        -h|--help|ayuda) uso; exit 0 ;;
-        estado|status)   ;;
-        80|on|salud)     quiero=1 ;;
-        100|off|completa) quiero=0 ;;
-        *) uso >&2; exit 2 ;;
+    case $action in
+        -h|--help|help) usage; exit 0 ;;
+        status)         ;;
+        80|on|health)   want=1 ;;
+        100|off|full)   want=0 ;;
+        *) usage >&2; exit 2 ;;
     esac
 
-    [[ $EUID -ne 0 ]] || die "ejecútalo como tu usuario normal, sin sudo; el script pide sudo cuando lo necesita."
+    [[ $EUID -ne 0 ]] || die "run it as your normal user, without sudo; the script asks for sudo when it needs it."
 
-    trap limpiar EXIT
-    asegurar_modulo
-    [[ -n $quiero ]] && aplicar "$quiero"
-    mostrar_estado
-    [[ -n $quiero ]] && sugerencia "$quiero"
+    trap cleanup EXIT
+    ensure_module
+    [[ -n $want ]] && apply_mode "$want"
+    show_status
+    [[ -n $want ]] && hint "$want"
     return 0
 }
 
