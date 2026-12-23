@@ -24,8 +24,7 @@
 MODULE_DESCRIPTION("Acer battery health control driver");
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Frederik Harwath <frederik@harwath.name>");
-#define WMI_GUID "79772EC5-04B1-4bfd-843C-61E7F77B6CC9"
-MODULE_ALIAS("wmi:" WMI_GUID);
+#define WMI_GUID "79772EC5-04B1-4BFD-843C-61E7F77B6CC9"
 
 #ifdef pr_fmt
 #undef pr_fmt
@@ -61,8 +60,8 @@ struct set_battery_health_control_input {
 } __packed;
 
 struct set_battery_health_control_output {
-	u8 uReturn;
-	u8 uReservedOut;
+	__le16 uReturn;
+	__le16 uReservedOut;
 } __packed;
 
 enum battery_mode { HEALTH_MODE = 1, CALIBRATION_MODE = 2 };
@@ -153,14 +152,15 @@ get_battery_health_control_status(struct battery_info *bat_status)
 		return AE_ERROR;
 	}
 
-	ret = *((struct get_battery_health_control_status_output *)
-			obj->buffer.pointer);
-	if (obj->buffer.length != 8) {
+	if (obj->buffer.length != sizeof(ret)) {
 		pr_err("WMI battery status call returned a buffer of "
 		       "unexpected length %d\n", obj->buffer.length);
 		kfree(obj);
 		return AE_ERROR;
 	}
+
+	ret = *((struct get_battery_health_control_status_output *)
+			obj->buffer.pointer);
 
 	bat_status->health_mode = ret.uFunctionList & HEALTH_MODE ?
 					  ret.uFunctionStatus[0] > 0 :
@@ -178,6 +178,7 @@ static acpi_status set_battery_health_control(u8 function, bool function_status)
 {
 	union acpi_object *obj;
 	acpi_status status;
+	struct set_battery_health_control_output *result;
 
 	/* Cf. comment regarding constant argument values in
 	   get_battery_health_control_status. */
@@ -187,8 +188,6 @@ static acpi_status set_battery_health_control(u8 function, bool function_status)
 		.uFunctionStatus = (u8)function_status,
 		.uReservedIn = { 0x0, 0x0, 0x0, 0x0, 0x0 }
 	};
-	struct set_battery_health_control_output ret;
-
 	struct acpi_buffer input = {
 		sizeof(struct set_battery_health_control_input), &params
 	};
@@ -208,12 +207,16 @@ static acpi_status set_battery_health_control(u8 function, bool function_status)
 		return AE_ERROR;
 	}
 
-	ret = *((struct set_battery_health_control_output *)obj->buffer.pointer);
+	result = (struct set_battery_health_control_output *)obj->buffer.pointer;
 
-	if (obj->buffer.length != 4) {
+	if (obj->buffer.length != sizeof(*result)) {
 		pr_err("WMI battery status set operation returned "
 			"a buffer of unexpected length %d\n",
 			obj->buffer.length);
+		status = AE_ERROR;
+	} else if (le16_to_cpu(result->uReturn) != 0) {
+		pr_err("firmware rejected the battery control request (0x%x)\n",
+		       le16_to_cpu(result->uReturn));
 		status = AE_ERROR;
 	}
 
@@ -284,7 +287,7 @@ static ssize_t temperature_show(struct device_driver *driver, char *buf)
 	if (value > U16_MAX)
 		return -ENXIO;
 
-	return sysfs_emit(buf, "%d\n", (value - 2731) * 100);
+	return sysfs_emit(buf, "%d\n", (int)value * 100 - 273150);
 }
 
 static ssize_t health_mode_show(struct device_driver *driver, char *buf)
@@ -300,16 +303,20 @@ static ssize_t health_mode_store(struct device_driver *driver, const char *buf,
 				 size_t count)
 {
 	bool param_val;
+	acpi_status status;
 	int err;
 	if (battery_status.health_mode < 0)
-		return 0;
+		return -EOPNOTSUPP;
 
 	err = kstrtobool(buf, &param_val);
 	if (err)
 		return err;
 
-	set_battery_health_control(HEALTH_MODE, param_val);
+	status = set_battery_health_control(HEALTH_MODE, param_val);
+	/* Re-read the state even on failure, so that it matches the firmware. */
 	update_state();
+	if (ACPI_FAILURE(status))
+		return -EIO;
 
 	return count;
 }
@@ -327,17 +334,21 @@ static ssize_t calibration_mode_store(struct device_driver *driver,
 				      const char *buf, size_t count)
 {
 	bool param_val;
+	acpi_status status;
 	int err;
 
 	if (battery_status.calibration_mode < 0)
-		return 0;
+		return -EOPNOTSUPP;
 
 	err = kstrtobool(buf, &param_val);
 	if (err)
 		return err;
 
-	set_battery_health_control(CALIBRATION_MODE, param_val);
+	status = set_battery_health_control(CALIBRATION_MODE, param_val);
+	/* Re-read the state even on failure, so that it matches the firmware. */
 	update_state();
+	if (ACPI_FAILURE(status))
+		return -EIO;
 
 	return count;
 }
@@ -359,6 +370,7 @@ static const struct wmi_device_id acer_wmi_battery_id_table[] = {
 	{ .guid_string = WMI_GUID },
 	{},
 };
+MODULE_DEVICE_TABLE(wmi, acer_wmi_battery_id_table);
 
 static struct wmi_driver acer_wmi_battery_driver = {
 	.driver = { .name = "acer-wmi-battery",

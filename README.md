@@ -1,5 +1,10 @@
 # acer-wmi-battery
 
+> **Linux 7.4 and later include their own `acer-wmi-battery` driver**
+> ([source](https://github.com/torvalds/linux/blob/v7.4/drivers/platform/x86/acer-wmi-battery.c),
+> built when `CONFIG_ACER_WMI_BATTERY` is enabled). Prefer it on those kernels;
+> see [Linux 7.4 and later](#linux-74-and-later).
+
 ## Description
 
 This repository contains an experimental Linux kernel driver for the
@@ -24,9 +29,33 @@ and type `make` in the cloned project directory. In more detail,
 on a Debian or Ubuntu system, you can build by:
 ```
 sudo apt install build-essential linux-headers-$(uname -r) git
-git clone https://github.com/frederik-h/acer-wmi-battery.git
+git clone https://github.com/jadfreex/acer-wmi-battery.git
 cd acer-wmi-battery
 make
+```
+
+This builds for the running kernel. To build for another one, use
+`make KVERSION=<kernel release>` or `make KDIR=<kernel build directory>`.
+
+## Installing with DKMS
+
+[DKMS](https://github.com/dkms-project/dkms) can rebuild the module
+automatically for new kernels. With DKMS installed, run from the cloned
+directory:
+```
+sudo dkms add .
+sudo dkms install acer-wmi-battery/0.1
+sudo modprobe acer-wmi-battery
+```
+The module declares an alias for the WMI device, so once installed it should
+also be loaded automatically at boot. DKMS will not build it for Linux 7.4 or
+later.
+
+DKMS works on a copy of the sources, so after updating the repository, remove
+the module and install it again. To remove it:
+```
+sudo dkms remove acer-wmi-battery/0.1 --all
+sudo rm -r /usr/src/acer-wmi-battery-0.1
 ```
 
 ## Using
@@ -50,6 +79,21 @@ time:
 ```
 sudo insmod acer-wmi-battery.ko enable_health_mode=1
 ```
+
+The current setting can be read as follows:
+```
+cat /sys/bus/wmi/drivers/acer-wmi-battery/health_mode
+```
+`1` means that the limit is enabled, `0` that it is disabled and `-1` that the
+laptop does not support it. The value is read from the firmware when the module
+is loaded and after each write through the module.
+
+To remove the charge limit:
+```
+echo 0 | sudo tee /sys/bus/wmi/drivers/acer-wmi-battery/health_mode
+```
+Writing fails with an error if the laptop does not support the mode or if the
+firmware does not accept the request.
 
 ### Calibration mode
 
@@ -78,6 +122,28 @@ The temperature of the battery in millidegree Celsius can be read as follows:
 ```
 cat /sys/bus/wmi/drivers/acer-wmi-battery/temperature
 ```
+
+### Linux 7.4 and later
+
+The in-kernel driver does not have the `health_mode` file. It adds
+`charge_types` to the battery (`BAT0` or `BAT1`), where `Long_Life` is the
+equivalent of health mode:
+```
+cat /sys/class/power_supply/BAT1/charge_types
+echo Long_Life | sudo tee /sys/class/power_supply/BAT1/charge_types  # enable limit
+echo Standard | sudo tee /sys/class/power_supply/BAT1/charge_types   # remove limit
+```
+It reports the battery temperature, in tenths of a degree Celsius, in the
+`temp` file of the same directory. It has no calibration mode.
+
+The kernel only offers `charge_types` on the models listed in its source. On
+other laptops it can be forced, at your own risk (this taints the kernel):
+```
+sudo modprobe -r acer-wmi-battery
+sudo modprobe acer-wmi-battery force=1
+```
+To keep that setting, put `options acer-wmi-battery force=1` in a file under
+`/etc/modprobe.d/`.
 
 ### Related work
 
