@@ -1,0 +1,260 @@
+#!/usr/bin/env bash
+# bateria — límite de carga al 80% ("modo salud") en laptops Acer desde Linux.
+#
+# Usa el driver experimental acer-wmi-battery:
+#   https://github.com/frederik-h/acer-wmi-battery
+# Probado a mano en una Acer Nitro AN517-55 con Fedora 44: el firmware guarda
+# el ajuste y lo respeta tras reinicios y apagados, aunque el módulo no esté
+# cargado. Por eso este script carga el módulo solo para leer o cambiar el
+# ajuste, y luego lo deja como estaba.
+#
+# Uso:
+#   bateria            muestra el estado (lee el ajuste real del firmware)
+#   bateria 80         activa el límite al 80%   (alias: on, salud)
+#   bateria 100        quita el límite            (alias: off, completa)
+#
+# Si el kernel cambió desde la última compilación, recompila el módulo solo.
+
+set -euo pipefail
+PATH="$PATH:/usr/sbin:/sbin"   # modinfo, insmod y rmmod viven ahí en algunas distros
+
+SRC_DIR="${ACER_WMI_BATTERY_DIR:-$HOME/repository/acer-wmi-battery}"
+REPO_URL="https://github.com/frederik-h/acer-wmi-battery.git"
+MODULE="acer_wmi_battery"
+KO="$SRC_DIR/acer-wmi-battery.ko"
+GUID="79772EC5-04B1-4BFD-843C-61E7F77B6CC9"
+KVER="$(uname -r)"
+
+# Rutas del sistema. Las variables BATERIA_* existen solo para pruebas.
+SYS="${BATERIA_SYS:-/sys}"
+KBUILD="${BATERIA_KBUILD:-/lib/modules/$KVER/build}"
+DRV="$SYS/bus/wmi/drivers/acer-wmi-battery"
+
+CARGADO_POR_MI=0
+
+die()  { printf 'bateria: %s\n' "$*" >&2; exit 1; }
+info() { printf '› %s\n' "$*"; }
+
+uso() {
+    cat <<'EOF'
+Uso: bateria [estado | 80 | 100]
+
+  estado   Muestra si el límite está activo (leído del firmware),
+           el porcentaje, el estado de carga y el cargador.
+  80       Activa el límite: la batería deja de cargar al 80%.
+           Alias: on, salud
+  100      Quita el límite: carga completa (por ejemplo, antes de un viaje).
+           Alias: off, completa
+
+Ejecútalo como tu usuario normal; pide sudo solo cuando lo necesita.
+Código del driver: ~/repository/acer-wmi-battery
+(otra ubicación: exporta ACER_WMI_BATTERY_DIR=/ruta).
+EOF
+}
+
+# ---------------------------------------------------------------- batería ---
+
+bateria_dir() {
+    local d
+    for d in "$SYS"/class/power_supply/BAT*; do
+        [[ -d $d ]] && { printf '%s\n' "$d"; return 0; }
+    done
+    return 1
+}
+
+# Busca el cargador por tipo (Mains = eliminador, USB = USB-C), no por nombre:
+# en esta Nitro se llama ACAD, pero en otras Acer puede llamarse AC o ADP1.
+cargador_conectado() {
+    local d tipo
+    for d in "$SYS"/class/power_supply/*; do
+        [[ -r $d/type && -r $d/online ]] || continue
+        tipo="$(<"$d/type")"
+        [[ $tipo == Mains || $tipo == USB ]] || continue
+        [[ $(<"$d/online") == 1 ]] && return 0
+    done
+    return 1
+}
+
+traducir() {
+    case $1 in
+        Charging)       echo "cargando" ;;
+        Discharging)    echo "descargando" ;;
+        "Not charging") echo "sin cargar" ;;
+        Full)           echo "llena" ;;
+        *)              echo "$1" ;;
+    esac
+}
+
+mostrar_estado() {
+    local bat cap st modo t
+    bat="$(bateria_dir)" || die "no encontré la batería en $SYS/class/power_supply"
+    cap="$(<"$bat/capacity")"
+    st="$(<"$bat/status")"
+    modo="$(<"$DRV/health_mode")"
+
+    case $modo in
+        1) printf 'Límite 80%%:  activado\n' ;;
+        0) printf 'Límite 80%%:  desactivado (carga hasta 100%%)\n' ;;
+        *) printf 'Límite 80%%:  no disponible (%s)\n' "$modo" ;;
+    esac
+    printf 'Batería:     %s%% · %s (%s)\n' "$cap" "$st" "$(traducir "$st")"
+    if cargador_conectado; then
+        printf 'Cargador:    conectado\n'
+    else
+        printf 'Cargador:    desconectado\n'
+    fi
+    # La temperatura viene en milésimas de °C; no todos los firmwares la dan.
+    if t="$(cat "$DRV/temperature" 2>/dev/null)" && [[ $t =~ ^-?[0-9]+$ ]] \
+        && (( t > -20000 && t < 100000 )); then
+        printf 'Temperatura: %s °C\n' "$(awk -v t="$t" 'BEGIN { printf "%.1f", t / 1000 }')"
+    fi
+}
+
+# ----------------------------------------------------------------- módulo ---
+
+tiene_guid() {
+    local d n
+    for d in "$SYS"/bus/wmi/devices/*; do
+        n="${d##*/}"
+        [[ ${n^^} == "$GUID"* ]] && return 0
+    done
+    return 1
+}
+
+instalar_dependencias() {
+    local faltan=() r=""
+    command -v make >/dev/null || faltan+=(make)
+    command -v gcc  >/dev/null || faltan+=(gcc)
+    [[ -d $KBUILD ]]           || faltan+=("kernel-devel-$KVER")
+    (( ${#faltan[@]} )) || return 0
+
+    printf 'Faltan paquetes para compilar: %s\n' "${faltan[*]}"
+    read -rp "¿Los instalo con dnf? [s/N] " r || r=""
+    [[ $r == [sS]* ]] || die "instálalos con: sudo dnf install ${faltan[*]}"
+    sudo dnf install -y "${faltan[@]}" \
+        || die "dnf no pudo instalarlos. Si no encuentra kernel-devel-$KVER, \
+probablemente hay un kernel nuevo pendiente: sudo dnf upgrade --refresh, \
+reinicia y vuelve a intentar."
+    [[ -d $KBUILD ]] || die "sigue sin aparecer $KBUILD; reinicia si acabas de actualizar el kernel."
+}
+
+compilar_si_hace_falta() {
+    local vm log
+    if [[ ! -d $SRC_DIR ]]; then
+        command -v git >/dev/null || die "no encontré $SRC_DIR y falta git: sudo dnf install git"
+        info "No encontré el código en $SRC_DIR; lo descargo."
+        git clone --depth 1 "$REPO_URL" "$SRC_DIR"
+    fi
+
+    if [[ -f $KO ]]; then
+        # vermagic dice para qué kernel se compiló; un .ko no carga en otro.
+        vm="$(modinfo -F vermagic "$KO" 2>/dev/null | awk '{ print $1 }')"
+        [[ $vm == "$KVER" ]] && return 0
+        info "El módulo es para el kernel ${vm:-desconocido} y estás en $KVER: recompilo."
+    else
+        info "Compilando el módulo para el kernel $KVER."
+    fi
+
+    instalar_dependencias
+    log="$(mktemp)"
+    if ! (cd "$SRC_DIR" && { make clean >/dev/null 2>&1 || true; } && make) >"$log" 2>&1; then
+        tail -n 30 "$log" >&2
+        die "falló la compilación (log completo: $log)"
+    fi
+    rm -f "$log"
+}
+
+asegurar_modulo() {
+    local err otro
+    [[ -d $DRV ]] && return 0
+
+    tiene_guid || die "el firmware no expone la interfaz WMI $GUID; este driver no funciona en este equipo."
+
+    # Si algún día el kernel de Fedora (o un paquete akmod/DKMS) instala su
+    # propia versión del driver, mezclarla con la compilada a mano da conflictos.
+    if otro="$(modinfo -n "$MODULE" 2>/dev/null)"; then
+        die "ya hay un $MODULE instalado en el sistema ($otro).
+  Si viene del kernel, revisa si existe /sys/class/power_supply/BAT*/charge_control_end_threshold:
+  quizá ya no necesitas este script."
+    fi
+
+    compilar_si_hace_falta
+
+    if ! err="$(sudo insmod "$KO" 2>&1)"; then
+        if [[ $err == *"Key was rejected"* ]]; then
+            die "Secure Boot está bloqueando el módulo. Hay que firmarlo con una llave MOK
+  (sección «Si algún día activas Secure Boot» de la guía)."
+        fi
+        die "insmod falló: $err"
+    fi
+    CARGADO_POR_MI=1
+}
+
+# Deja el módulo como lo encontró. Descargarlo no cambia el ajuste: la función
+# de salida del driver solo lo desregistra y no le habla al firmware.
+limpiar() {
+    if (( CARGADO_POR_MI )); then
+        sudo rmmod "$MODULE" 2>/dev/null \
+            || printf 'bateria: no pude descargar el módulo; se irá al reiniciar.\n' >&2
+    fi
+}
+
+# ----------------------------------------------------------------- ajuste ---
+
+aplicar() {
+    local quiero="$1" actual nombre
+    [[ $quiero == 1 ]] && nombre="activado" || nombre="desactivado"
+
+    actual="$(<"$DRV/health_mode")"
+    [[ $actual == -1 ]] && die "el firmware dice que no soporta el modo salud."
+
+    if [[ $actual == "$quiero" ]]; then
+        info "El límite ya estaba $nombre; no cambio nada."
+    else
+        echo "$quiero" | sudo tee "$DRV/health_mode" >/dev/null
+        # El driver vuelve a consultar al firmware después de escribir,
+        # así que esta lectura es la respuesta real del firmware.
+        actual="$(<"$DRV/health_mode")"
+        [[ $actual == "$quiero" ]] \
+            || die "escribí $quiero pero el firmware reporta $actual; el cambio no se aplicó."
+        info "Límite $nombre (confirmado por el firmware)."
+    fi
+}
+
+sugerencia() {
+    local quiero="$1" bat cap st
+    bat="$(bateria_dir)" || return 0
+    cap="$(<"$bat/capacity")"
+    st="$(<"$bat/status")"
+    cargador_conectado || return 0
+    if [[ $quiero == 1 && $st == Charging ]] && (( cap >= 80 )); then
+        echo
+        info "Sigue cargando arriba de 80%. Dale un par de minutos y revisa con: bateria"
+    elif [[ $quiero == 0 && $st == "Not charging" ]] && (( cap < 100 )); then
+        echo
+        info "Puede tardar unos minutos en empezar a cargar. Revisa con: bateria"
+    fi
+}
+
+main() {
+    local accion="${1:-estado}" quiero=""
+
+    case $accion in
+        -h|--help|ayuda) uso; exit 0 ;;
+        estado|status)   ;;
+        80|on|salud)     quiero=1 ;;
+        100|off|completa) quiero=0 ;;
+        *) uso >&2; exit 2 ;;
+    esac
+
+    [[ $EUID -ne 0 ]] || die "ejecútalo como tu usuario normal, sin sudo; el script pide sudo cuando lo necesita."
+
+    trap limpiar EXIT
+    asegurar_modulo
+    [[ -n $quiero ]] && aplicar "$quiero"
+    mostrar_estado
+    [[ -n $quiero ]] && sugerencia "$quiero"
+    return 0
+}
+
+main "$@"
